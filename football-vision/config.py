@@ -45,3 +45,55 @@ class Config:
     field_height_yards: float = 53.3
     max_track_age: int = 30
     action_window_frames: int = 15
+
+    # ── Action classifier speed thresholds (pixels / frame) ──────────
+    # NOTE: these need tuning per camera angle, zoom level, and
+    # resolution.  Run ``ActionClassifier.calibrate()`` on a short clip
+    # to obtain sensible starting values for your footage.
+    speed_stationary: float = 1.0
+    speed_walking_max: float = 4.0
+    speed_jogging_max: float = 10.0
+    near_ball_distance_px: float = 150.0
+    cutting_angle_deg: float = 60.0
+    cutting_min_speed: float = 5.0
+    backpedal_angle_deg: float = 150.0
+
+    # ── Pose estimation (TIER 2, optional) ───────────────────────────
+    use_pose_estimation: bool = False
+    pose_model_path: str = "yolov8x-pose.pt"
+
+    # ── Video metadata ───────────────────────────────────────────────
+    video_fps: float = 30.0
+
+    # ── Field mapping / calibration ──────────────────────────────────
+    calibration_path: str = "calibration.json"
+
+    # ── Annotation toggles ───────────────────────────────────────────
+    show_trails: bool = True
+    show_minimap: bool = True
+    show_speed: bool = True
+    show_actions: bool = True
+    show_legend: bool = True
+    trail_length: int = 30
+    minimap_width: int = 200
+    minimap_height: int = 120
+
+    # ── Performance ──────────────────────────────────────────────────
+    detect_every_n: int = 1
+    use_fp16: bool = False
+
+    # ── ROI masking (fraction of frame height to ignore) ─────────────
+    roi_mask_top: float = 0.0
+    roi_mask_bottom: float = 0.0
+
+    # ── Replay detection ─────────────────────────────────────────────
+    replay_detection: bool = True
+    replay_similarity_threshold: float = 0.97
+    replay_buffer_seconds: float = 5.0
+
+    # ── Zoom change detection ────────────────────────────────────────
+    zoom_change_ratio: float = 0.35
+    zoom_change_min_tracks: int = 5
+
+    # ── Data export ──────────────────────────────────────────────────
+    output_format: str | None = None

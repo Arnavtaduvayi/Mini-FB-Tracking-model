@@ -30,6 +30,7 @@ HISTORY_MAXLEN: int = 60
 VELOCITY_WINDOW: int = 5
 CAMERA_CUT_DISPLACEMENT_RATIO: float = 0.25
 CAMERA_CUT_TRACK_FRACTION: float = 0.75
+_ZOOM_CHANGE_RATIO_DEFAULT: float = 0.35
 
 
 @dataclass
@@ -85,6 +86,7 @@ class PlayerTracker:
         self._ball_track: TrackedPlayer | None = None
         self._frame_index: int = 0
         self._prev_centers: dict[int, tuple[float, float]] = {}
+        self._prev_bbox_areas: dict[int, float] = {}
 
         logger.info(
             "PlayerTracker initialised (lost_track_buffer=%d, activation_thresh=%.2f).",
@@ -122,10 +124,16 @@ class PlayerTracker:
 
         new_centers = self._extract_centers(tracked)
 
-        if frame_shape is not None and self._is_camera_cut(new_centers, frame_shape):
+        is_cut = frame_shape is not None and self._is_camera_cut(
+            new_centers, frame_shape
+        )
+        is_zoom = self._is_zoom_change(tracked)
+
+        if is_cut or is_zoom:
+            label = "Camera cut" if is_cut else "Zoom change"
             logger.warning(
-                "Camera cut detected at frame %d — resetting all tracks.",
-                self._frame_index,
+                "%s detected at frame %d — resetting all tracks.",
+                label, self._frame_index,
             )
             self.reset()
             tracked = self._byte_track.update_with_detections(sv_dets)
@@ -136,6 +144,7 @@ class PlayerTracker:
         self._update_ball(balls)
 
         self._prev_centers = new_centers
+        self._prev_bbox_areas = self._extract_areas(tracked)
 
         active = self.get_all_active_tracks()
         logger.debug(
@@ -177,6 +186,7 @@ class PlayerTracker:
         self._tracks.clear()
         self._ball_track = None
         self._prev_centers.clear()
+        self._prev_bbox_areas.clear()
         self._frame_index = 0
         logger.info("Tracker state fully reset.")
 
@@ -342,3 +352,44 @@ class PlayerTracker:
             x1, y1, x2, y2 = tracked.xyxy[i]
             centers[tid] = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
         return centers
+
+    @staticmethod
+    def _extract_areas(tracked: sv.Detections) -> dict[int, float]:
+        """Map ``track_id → bbox area`` for every tracked detection."""
+        areas: dict[int, float] = {}
+        if tracked.tracker_id is None or len(tracked) == 0:
+            return areas
+        for i in range(len(tracked)):
+            tid = int(tracked.tracker_id[i])
+            x1, y1, x2, y2 = tracked.xyxy[i]
+            areas[tid] = float((x2 - x1) * (y2 - y1))
+        return areas
+
+    def _is_zoom_change(self, tracked: sv.Detections) -> bool:
+        """Detect sudden camera zoom by checking bbox area ratios.
+
+        If most continuing tracks have their bbox area change by more
+        than ``config.zoom_change_ratio`` simultaneously, a zoom event
+        is declared.
+        """
+        if not self._prev_bbox_areas:
+            return False
+        new_areas = self._extract_areas(tracked)
+        matched = set(self._prev_bbox_areas) & set(new_areas)
+        min_tracks = getattr(self.config, "zoom_change_min_tracks", 5)
+        if len(matched) < min_tracks:
+            return False
+
+        ratio_thresh = getattr(self.config, "zoom_change_ratio", _ZOOM_CHANGE_RATIO_DEFAULT)
+        big_changes = 0
+        for tid in matched:
+            old_a = self._prev_bbox_areas[tid]
+            new_a = new_areas[tid]
+            if old_a < 1.0:
+                continue
+            ratio = abs(new_a - old_a) / old_a
+            if ratio > ratio_thresh:
+                big_changes += 1
+
+        fraction = big_changes / len(matched)
+        return fraction >= CAMERA_CUT_TRACK_FRACTION

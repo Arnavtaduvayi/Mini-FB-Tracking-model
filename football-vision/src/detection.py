@@ -81,6 +81,7 @@ class PlayerDetector:
         """
         self.config = config
         self._model = None
+        self._use_fp16: bool = config.use_fp16 and config.device != "cpu"
         self.load_model()
 
     def load_model(self) -> None:
@@ -130,13 +131,14 @@ class PlayerDetector:
             iou=self.config.iou_threshold,
             classes=list(self._INTERESTED_CLASSES),
             verbose=False,
+            half=self._use_fp16,
         )
 
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
             logger.debug("No detections in frame.")
             return [], []
 
-        return self._parse_results(results[0])
+        return self._parse_results(results[0], frame_height=frame.shape[0])
 
     # ------------------------------------------------------------------
     # Batch inference
@@ -171,14 +173,16 @@ class PlayerDetector:
             iou=self.config.iou_threshold,
             classes=list(self._INTERESTED_CLASSES),
             verbose=False,
+            half=self._use_fp16,
         )
 
         outputs: list[tuple[list[Detection], list[Detection]]] = []
-        for res in results:
+        for idx, res in enumerate(results):
             if res.boxes is None or len(res.boxes) == 0:
                 outputs.append(([], []))
             else:
-                outputs.append(self._parse_results(res))
+                fh = frames[idx].shape[0] if idx < len(frames) else None
+                outputs.append(self._parse_results(res, frame_height=fh))
 
         logger.debug("Batch inference complete — %d results.", len(outputs))
         return outputs
@@ -187,26 +191,42 @@ class PlayerDetector:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _parse_results(self, result) -> tuple[list[Detection], list[Detection]]:
+    def _parse_results(
+        self,
+        result: object,
+        frame_height: int | None = None,
+    ) -> tuple[list[Detection], list[Detection]]:
         """Convert a single Ultralytics ``Results`` object into Detection lists.
 
         Args:
-            result: One element from ``model.predict()``.
+            result:       One element from ``model.predict()``.
+            frame_height: Frame height for ROI masking.  When ``None``,
+                          no ROI filtering is applied.
 
         Returns:
             ``(persons, balls)`` detection lists.
         """
-        boxes = result.boxes
-        names = result.names  # {class_id: class_name, …}
+        boxes = result.boxes  # type: ignore[attr-defined]
+        names = result.names  # type: ignore[attr-defined]
 
         xyxy = boxes.xyxy.cpu().numpy()
         confs = boxes.conf.cpu().numpy()
         cls_ids = boxes.cls.cpu().numpy().astype(int)
 
+        roi_top: float = 0.0
+        roi_bottom: float = float("inf")
+        if frame_height is not None and frame_height > 0:
+            roi_top = self.config.roi_mask_top * frame_height
+            roi_bottom = frame_height - self.config.roi_mask_bottom * frame_height
+
         persons: list[Detection] = []
         balls: list[Detection] = []
 
         for bbox_arr, conf, cid in zip(xyxy, confs, cls_ids):
+            cy = (float(bbox_arr[1]) + float(bbox_arr[3])) / 2.0
+            if cy < roi_top or cy > roi_bottom:
+                continue
+
             det = Detection(
                 bbox=(float(bbox_arr[0]), float(bbox_arr[1]),
                       float(bbox_arr[2]), float(bbox_arr[3])),
