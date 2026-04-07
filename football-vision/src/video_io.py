@@ -8,6 +8,7 @@ automatically.
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 from typing import Generator
 
@@ -16,10 +17,12 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+_IS_MAC = sys.platform == "darwin"
+
 _CODEC_MAP: dict[str, str] = {
-    ".mp4": "mp4v",
+    ".mp4": "avc1" if _IS_MAC else "mp4v",
     ".avi": "XVID",
-    ".mov": "mp4v",
+    ".mov": "avc1" if _IS_MAC else "mp4v",
     ".mkv": "X264",
     ".wmv": "WMV2",
 }

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from io import StringIO
 
 import numpy as np
 import pytest
 
 from config import Config
-from src.action_classifier import ActionClassifier, PlayerAction
+from src.action_classifier import (
+    ActionClassifier,
+    FormationAnalyzer,
+    PlayerAction,
+    _SpeedCalibrator,
+)
 from src.tracking import BALL_TRACK_ID, TrackedPlayer
 
 
@@ -20,7 +24,6 @@ def _track_with_positions(
     track_id: int,
     positions: list[tuple[float, float]],
 ) -> TrackedPlayer:
-    """Build a TrackedPlayer whose position_history is pre-filled."""
     history: deque[tuple[float, float]] = deque(positions, maxlen=60)
     last = positions[-1] if positions else (0.0, 0.0)
     bbox = (last[0] - 25, last[1] - 50, last[0] + 25, last[1] + 50)
@@ -29,42 +32,34 @@ def _track_with_positions(
         vx = positions[-1][0] - positions[-2][0]
         vy = positions[-1][1] - positions[-2][1]
     return TrackedPlayer(
-        track_id=track_id,
-        bbox=bbox,
-        confidence=0.9,
-        center=last,
-        velocity=(vx, vy),
-        position_history=history,
-        is_active=True,
+        track_id=track_id, bbox=bbox, confidence=0.9, center=last,
+        velocity=(vx, vy), position_history=history, is_active=True,
     )
 
 
 def _stationary_track(track_id: int = 1) -> TrackedPlayer:
-    return _track_with_positions(
-        track_id, [(200.0, 300.0)] * 20
-    )
+    return _track_with_positions(track_id, [(200.0, 300.0)] * 20)
 
 
 def _walking_track(track_id: int = 2) -> TrackedPlayer:
     return _track_with_positions(
-        track_id, [(100.0 + i * 2.5, 300.0) for i in range(20)]
+        track_id, [(100.0 + i * 2.5, 300.0) for i in range(20)],
     )
 
 
 def _jogging_track(track_id: int = 3) -> TrackedPlayer:
     return _track_with_positions(
-        track_id, [(100.0 + i * 7.0, 300.0) for i in range(20)]
+        track_id, [(100.0 + i * 7.0, 300.0) for i in range(20)],
     )
 
 
 def _sprinting_track(track_id: int = 4) -> TrackedPlayer:
     return _track_with_positions(
-        track_id, [(100.0 + i * 15.0, 300.0) for i in range(20)]
+        track_id, [(100.0 + i * 15.0, 300.0) for i in range(20)],
     )
 
 
 def _cutting_track(track_id: int = 5) -> TrackedPlayer:
-    """Moves right at speed 8, then abruptly turns upward."""
     pts: list[tuple[float, float]] = []
     for i in range(10):
         pts.append((100.0 + i * 8.0, 300.0))
@@ -74,7 +69,6 @@ def _cutting_track(track_id: int = 5) -> TrackedPlayer:
 
 
 def _backpedaling_track(track_id: int = 6) -> TrackedPlayer:
-    """Runs right for 15 frames at 6 px/frame, then reverses at 5 px/frame."""
     pts: list[tuple[float, float]] = []
     for i in range(15):
         pts.append((100.0 + i * 6.0, 300.0))
@@ -89,8 +83,7 @@ def _ball_track(center: tuple[float, float] = (200.0, 300.0)) -> TrackedPlayer:
     return TrackedPlayer(
         track_id=BALL_TRACK_ID,
         bbox=(center[0] - 5, center[1] - 5, center[0] + 5, center[1] + 5),
-        confidence=0.85,
-        center=center,
+        confidence=0.85, center=center,
         position_history=deque([center] * 10, maxlen=60),
         is_active=True,
     )
@@ -117,11 +110,21 @@ class TestPlayerAction:
         assert pa.speed_mph is None
         assert pa.is_near_ball is False
         assert pa.distance_to_ball_yards is None
+        assert pa.estimated_role is None
+        assert pa.role_confidence == 0.0
 
     def test_immutable(self) -> None:
         pa = PlayerAction(primary_action="jogging", confidence=0.8)
         with pytest.raises(AttributeError):
             pa.confidence = 0.5  # type: ignore[misc]
+
+    def test_with_role(self) -> None:
+        pa = PlayerAction(
+            primary_action="stationary", confidence=0.9,
+            estimated_role="quarterback", role_confidence=0.6,
+        )
+        assert pa.estimated_role == "quarterback"
+        assert pa.role_confidence == 0.6
 
 
 # ── TIER 1 speed-based ──────────────────────────────────────────────
@@ -158,15 +161,11 @@ class TestSpecialActions:
         assert result[6].primary_action == "backpedaling"
 
     def test_converging_on_ball(self, classifier: ActionClassifier) -> None:
-        """Player moving toward a stationary ball."""
         ball = _ball_track((300.0, 300.0))
-        ball_hist = deque([(300.0, 300.0)] * 10, maxlen=60)
-        ball.position_history = ball_hist
-
+        ball.position_history = deque([(300.0, 300.0)] * 10, maxlen=60)
         player_pts = [(300.0 + (20 - i) * 15.0, 300.0) for i in range(20)]
         player = _track_with_positions(7, player_pts)
         player.position_history = deque(player_pts, maxlen=60)
-
         result = classifier.classify([player], ball)
         assert result[7].primary_action == "converging_on_ball"
 
@@ -175,20 +174,15 @@ class TestSpecialActions:
 
 class TestBallProximity:
     def test_near_ball(self, classifier: ActionClassifier) -> None:
-        player = _stationary_track(1)
-        ball = _ball_track((210.0, 310.0))
-        result = classifier.classify([player], ball)
+        result = classifier.classify([_stationary_track(1)], _ball_track((210.0, 310.0)))
         assert result[1].is_near_ball is True
 
     def test_far_from_ball(self, classifier: ActionClassifier) -> None:
-        player = _stationary_track(1)
-        ball = _ball_track((900.0, 900.0))
-        result = classifier.classify([player], ball)
+        result = classifier.classify([_stationary_track(1)], _ball_track((900.0, 900.0)))
         assert result[1].is_near_ball is False
 
     def test_no_ball(self, classifier: ActionClassifier) -> None:
-        player = _stationary_track(1)
-        result = classifier.classify([player], None)
+        result = classifier.classify([_stationary_track(1)], None)
         assert result[1].is_near_ball is False
         assert result[1].distance_to_ball_yards is None
 
@@ -198,16 +192,17 @@ class TestBallProximity:
 class TestUnitConversion:
     def test_speed_mph_with_calibration(self, classifier: ActionClassifier) -> None:
         result = classifier.classify(
-            [_sprinting_track()], None, pixels_per_yard=10.0
+            [_sprinting_track()], None, pixels_per_yard=10.0,
         )
         mph = result[4].speed_mph
         assert mph is not None
         assert mph > 0
 
     def test_distance_yards(self, classifier: ActionClassifier) -> None:
-        player = _stationary_track(1)
-        ball = _ball_track((350.0, 300.0))
-        result = classifier.classify([player], ball, pixels_per_yard=10.0)
+        result = classifier.classify(
+            [_stationary_track(1)], _ball_track((350.0, 300.0)),
+            pixels_per_yard=10.0,
+        )
         assert result[1].distance_to_ball_yards is not None
         assert result[1].distance_to_ball_yards == pytest.approx(15.0, abs=1.0)
 
@@ -229,6 +224,40 @@ class TestCalibrate:
     def test_empty_samples(self) -> None:
         result = ActionClassifier.calibrate([], fps=30.0)
         assert result == {}
+
+
+# ── Auto-calibration ─────────────────────────────────────────────────
+
+class TestAutoCalibration:
+    def test_calibrator_activates(self) -> None:
+        cal = _SpeedCalibrator(warmup_frames=5)
+        for _ in range(6):
+            cal.feed([1.0, 3.0, 7.0, 12.0, 15.0])
+        assert cal.is_calibrated is True
+        assert cal.thresh_stationary > 0.0
+        assert cal.thresh_walking_max > cal.thresh_stationary
+        assert cal.thresh_jogging_max > cal.thresh_walking_max
+
+    def test_calibrator_not_enough_samples(self) -> None:
+        cal = _SpeedCalibrator(warmup_frames=5)
+        for _ in range(6):
+            cal.feed([1.0])
+        assert cal.is_calibrated is False
+
+    def test_classifier_uses_auto_thresholds(self) -> None:
+        config = Config(device="cpu", use_pose_estimation=False,
+                        calibration_frames=3)
+        clf = ActionClassifier(config)
+        for _ in range(8):
+            clf.classify([
+                _stationary_track(1),
+                _walking_track(2),
+                _jogging_track(3),
+                _sprinting_track(4),
+                _stationary_track(5),
+                _walking_track(6),
+            ], None)
+        assert clf.is_calibrated is True
 
 
 # ── Edge cases ───────────────────────────────────────────────────────
@@ -264,6 +293,39 @@ class TestEdgeCases:
         assert result[1].primary_action == "stationary"
         assert result[2].primary_action == "walking"
         assert result[3].primary_action == "sprinting"
+
+
+# ── Formation analyser ───────────────────────────────────────────────
+
+class TestFormationAnalyzer:
+    def test_find_los(self) -> None:
+        xs = [500.0, 502.0, 498.0, 501.0, 505.0, 200.0, 800.0]
+        los = FormationAnalyzer._find_los(xs)
+        assert los is not None
+        assert 495.0 < los < 510.0
+
+    def test_empty_xs(self) -> None:
+        assert FormationAnalyzer._find_los([]) is None
+
+    def test_assigns_linemen(self) -> None:
+        fa = FormationAnalyzer(pixels_per_yard=10.0)
+        tracks = []
+        for i in range(5):
+            t = _stationary_track(i + 1)
+            t.center = (500.0 + i * 5, 300.0)
+            t.velocity = (0.0, 0.0)
+            tracks.append(t)
+        # Add a wide player
+        wr = _stationary_track(10)
+        wr.center = (700.0, 300.0)
+        wr.velocity = (0.0, 0.0)
+        tracks.append(wr)
+
+        team_labels = {t.track_id: 0 for t in tracks}
+        roles = fa.analyse(tracks, team_labels)
+
+        lineman_count = sum(1 for r, _ in roles.values() if r == "lineman")
+        assert lineman_count >= 3
 
 
 # ── Geometry helpers ─────────────────────────────────────────────────

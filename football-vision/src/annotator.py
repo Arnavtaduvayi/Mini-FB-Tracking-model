@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import supervision as sv
 
+from src.detection import Detection
 from src.tracking import BALL_TRACK_ID, TrackedPlayer
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ _TEAM_DEFAULTS_BGR: dict[int, tuple[int, int, int]] = {
     0: (51, 102, 255),    # team 0 — orange-red
     1: (255, 102, 51),    # team 1 — blue
     -1: (0, 255, 255),    # referee — yellow
+    -2: (128, 128, 128),  # staff / coach — grey
 }
 _UNKNOWN_BGR = (160, 160, 160)
 _BALL_BGR = (0, 165, 255)
@@ -60,6 +62,7 @@ class FrameAnnotator:
             _bgr_to_sv(_TEAM_DEFAULTS_BGR.get(0, _UNKNOWN_BGR)),   # idx 1 → team 0
             _bgr_to_sv(_TEAM_DEFAULTS_BGR.get(1, _UNKNOWN_BGR)),   # idx 2 → team 1
             _bgr_to_sv(_UNKNOWN_BGR),                              # idx 3 → unknown
+            _bgr_to_sv(_TEAM_DEFAULTS_BGR.get(-2, _UNKNOWN_BGR)),  # idx 4 → staff
         ])
 
         self._box_ann = sv.BoxAnnotator(
@@ -96,6 +99,7 @@ class FrameAnnotator:
             _bgr_to_sv(self._team_colors.get(0, _UNKNOWN_BGR)),
             _bgr_to_sv(self._team_colors.get(1, _UNKNOWN_BGR)),
             _bgr_to_sv(_UNKNOWN_BGR),
+            _bgr_to_sv(self._team_colors.get(-2, _UNKNOWN_BGR)),
         ])
         self._box_ann = sv.BoxAnnotator(
             color=palette, thickness=2, color_lookup=sv.ColorLookup.CLASS,
@@ -156,7 +160,15 @@ class FrameAnnotator:
 
             frame = self._box_ann.annotate(scene=frame, detections=dets)
 
-            id_labels = [f"#{t.track_id}" for t in player_tracks]
+            id_labels = []
+            for t in player_tracks:
+                tid = team_labels.get(t.track_id, -1)
+                if tid == -1:
+                    id_labels.append(f"REF #{t.track_id}")
+                elif tid == -2:
+                    id_labels.append(f"STAFF #{t.track_id}")
+                else:
+                    id_labels.append(f"#{t.track_id}")
             frame = self._id_label.annotate(
                 scene=frame, detections=dets, labels=id_labels,
             )
@@ -180,26 +192,75 @@ class FrameAnnotator:
 
         return frame
 
+    def draw_play_state(
+        self,
+        frame: np.ndarray,
+        state_label: str,
+    ) -> None:
+        """Draw the current play state as a badge in the top-centre.
+
+        Args:
+            frame:       BGR image (modified in-place).
+            state_label: Text like ``"PRE_SNAP"`` or ``"LIVE_PLAY"``.
+        """
+        color_map: dict[str, tuple[int, int, int]] = {
+            "PRE_SNAP": (0, 200, 200),
+            "LIVE_PLAY": (0, 200, 0),
+            "PLAY_OVER": (0, 0, 200),
+            "BETWEEN_PLAYS": (160, 160, 160),
+        }
+        bg = color_map.get(state_label, (160, 160, 160))
+
+        (tw, th), _ = cv2.getTextSize(
+            state_label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2,
+        )
+        h, w = frame.shape[:2]
+        cx = w // 2
+        pad = 8
+        x1 = cx - tw // 2 - pad
+        y1 = 6
+        x2 = cx + tw // 2 + pad
+        y2 = y1 + th + pad * 2
+
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), bg, -1)
+        cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), bg, 2)
+        cv2.putText(
+            frame, state_label,
+            (cx - tw // 2, y1 + th + pad),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55, _TEXT_BGR, 2, cv2.LINE_AA,
+        )
+
     # ------------------------------------------------------------------
     # Supervision detection builder
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _team_to_palette_idx(team_id: int) -> int:
+        """Map team_id to palette index: -1→0, 0→1, 1→2, unknown→3, -2→4."""
+        if team_id == -1:
+            return 0
+        if team_id == -2:
+            return 4
+        if 0 <= team_id <= 1:
+            return team_id + 1
+        return 3
 
     @staticmethod
     def _build_detections(
         tracks: list[TrackedPlayer],
         team_labels: dict[int, int],
     ) -> sv.Detections:
-        """Convert TrackedPlayer list → sv.Detections.
-
-        ``class_id`` is mapped to palette index: referee(-1)→0,
-        team0→1, team1→2, unknown→3.
-        """
+        """Convert TrackedPlayer list to sv.Detections."""
         xyxy = np.array([t.bbox for t in tracks], dtype=np.float32)
         conf = np.array([t.confidence for t in tracks], dtype=np.float32)
         cls = np.array(
-            [team_labels.get(t.track_id, -2) + 1 for t in tracks], dtype=int,
+            [FrameAnnotator._team_to_palette_idx(
+                team_labels.get(t.track_id, -1),
+            ) for t in tracks],
+            dtype=int,
         )
-        cls = np.clip(cls, 0, 3)
         tid = np.array([t.track_id for t in tracks], dtype=int)
         return sv.Detections(
             xyxy=xyxy, confidence=conf, class_id=cls, tracker_id=tid,
@@ -256,7 +317,12 @@ class FrameAnnotator:
         x0, y0 = 10, 10
         for team_id in sorted(counts):
             color = self._team_colors.get(team_id, _UNKNOWN_BGR)
-            label = f"Ref" if team_id == -1 else f"Team {team_id}"
+            if team_id == -1:
+                label = "Ref"
+            elif team_id == -2:
+                label = "Staff"
+            else:
+                label = f"Team {team_id}"
             text = f"{label}: {counts[team_id]}"
             cv2.rectangle(frame, (x0, y0), (x0 + 14, y0 + 14), color, -1)
             cv2.putText(
@@ -332,3 +398,62 @@ class FrameAnnotator:
         x1 = w - mw - 10
         y1 = h - mh - 10
         frame[y1:y1 + mh, x1:x1 + mw] = minimap
+
+    # ------------------------------------------------------------------
+    # Debug: draw rejected / filtered detections
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def draw_rejected(
+        frame: np.ndarray,
+        rejected: list[Detection],
+        sideline_ids: set[int] | None = None,
+        tracks: list[TrackedPlayer] | None = None,
+    ) -> np.ndarray:
+        """Draw rejected detections as grey semi-transparent boxes.
+
+        Also draws sideline-flagged tracks in a distinct style.
+
+        Args:
+            frame:        BGR image (modified in-place).
+            rejected:     Detections rejected by :class:`PlayerFilter`.
+            sideline_ids: Track IDs flagged as sideline by the motion filter.
+            tracks:       Active tracked players (for drawing sideline overlays).
+
+        Returns:
+            The annotated frame.
+        """
+        overlay = frame.copy()
+
+        for det in rejected:
+            x1, y1, x2, y2 = (
+                int(det.bbox[0]), int(det.bbox[1]),
+                int(det.bbox[2]), int(det.bbox[3]),
+            )
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), (128, 128, 128), -1)
+
+        cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
+
+        for det in rejected:
+            x1, y1, x2, y2 = (
+                int(det.bbox[0]), int(det.bbox[1]),
+                int(det.bbox[2]), int(det.bbox[3]),
+            )
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
+            cv2.putText(frame, "X", (x1 + 2, y1 + 14),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1,
+                        cv2.LINE_AA)
+
+        if sideline_ids and tracks:
+            for tp in tracks:
+                if tp.track_id in sideline_ids:
+                    x1, y1, x2, y2 = (
+                        int(tp.bbox[0]), int(tp.bbox[1]),
+                        int(tp.bbox[2]), int(tp.bbox[3]),
+                    )
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 128, 128), 2)
+                    cv2.putText(frame, "SIDELINE", (x1, y1 - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.35,
+                                (0, 128, 128), 1, cv2.LINE_AA)
+
+        return frame

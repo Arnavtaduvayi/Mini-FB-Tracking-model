@@ -36,6 +36,8 @@ class TestParseArgs:
         assert ns.half is False
         assert ns.detect_every_n is None
         assert ns.output_format is None
+        assert ns.fast is False
+        assert ns.show_staff is False
 
     def test_input_output(self) -> None:
         ns = parse_args(["--input", "vid.mp4", "--output", "out.mp4"])
@@ -83,6 +85,14 @@ class TestParseArgs:
         assert ns.roi_mask_top == pytest.approx(0.1)
         assert ns.roi_mask_bottom == pytest.approx(0.15)
 
+    def test_fast_flag(self) -> None:
+        ns = parse_args(["--fast"])
+        assert ns.fast is True
+
+    def test_show_staff_flag(self) -> None:
+        ns = parse_args(["--show-staff"])
+        assert ns.show_staff is True
+
 
 # ── Config building ──────────────────────────────────────────────────
 
@@ -119,6 +129,24 @@ class TestBuildConfig:
         cfg = build_config(ns)
         assert cfg.roi_mask_top == pytest.approx(0.1)
         assert cfg.roi_mask_bottom == pytest.approx(0.15)
+
+    def test_fast_mode_overrides(self) -> None:
+        ns = parse_args(["--fast"])
+        cfg = build_config(ns)
+        assert cfg.fast_mode is True
+        assert cfg.yolo_model == "yolov8m.pt"
+        assert cfg.detect_every_n == 3
+        assert cfg.use_pose_estimation is False
+
+    def test_fast_mode_respects_explicit_model(self) -> None:
+        ns = parse_args(["--fast", "--model", "yolov8n.pt"])
+        cfg = build_config(ns)
+        assert cfg.yolo_model == "yolov8n.pt"
+
+    def test_show_staff_override(self) -> None:
+        ns = parse_args(["--show-staff"])
+        cfg = build_config(ns)
+        assert cfg.show_staff is True
 
 
 # ── PipelineStats ─────────────────────────────────────────────────────
@@ -217,6 +245,20 @@ class TestPipelineStats:
         report = stats.build_report()
         assert report["players"][0]["most_common_action"] == "walking"
 
+    def test_action_percentages(self) -> None:
+        stats = PipelineStats()
+        t = _make_track(1)
+        for act in ["walking", "walking", "walking", "sprinting"]:
+            stats.update(
+                [t], {},
+                {1: PlayerAction(act, 0.9, is_near_ball=False)},
+                {},
+            )
+        report = stats.build_report()
+        pcts = report["players"][0]["action_pcts"]
+        assert pcts["walking"] == pytest.approx(75.0)
+        assert pcts["sprinting"] == pytest.approx(25.0)
+
 
 # ── Report printing ──────────────────────────────────────────────────
 
@@ -311,18 +353,34 @@ class TestStageTimer:
 
 class TestReplayDetector:
     def test_first_frame_never_replay(self) -> None:
-        det = ReplayDetector(buffer_seconds=1, fps=10, threshold=0.99)
+        det = ReplayDetector(buffer_seconds=1, fps=10, threshold=0.99,
+                             skip_recent_seconds=0.3)
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         assert det.is_replay(frame) is False
 
-    def test_identical_frame_is_replay(self) -> None:
-        det = ReplayDetector(buffer_seconds=1, fps=10, threshold=0.95)
+    def test_consecutive_identical_not_replay(self) -> None:
+        """Consecutive identical frames should NOT be flagged — they are
+        within the skip_recent window."""
+        det = ReplayDetector(buffer_seconds=2, fps=10, threshold=0.95,
+                             skip_recent_seconds=0.5)
         frame = np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
         det.is_replay(frame)
-        assert det.is_replay(frame.copy()) is True
+        assert det.is_replay(frame.copy()) is False
+
+    def test_old_identical_frame_is_replay(self) -> None:
+        """A frame matching one from >skip_recent ago IS a replay."""
+        det = ReplayDetector(buffer_seconds=5, fps=10, threshold=0.90,
+                             skip_recent_seconds=0.2)
+        target = np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
+        det.is_replay(target)
+        for _ in range(5):
+            diff = np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
+            det.is_replay(diff)
+        assert det.is_replay(target.copy()) is True
 
     def test_different_frame_not_replay(self) -> None:
-        det = ReplayDetector(buffer_seconds=1, fps=10, threshold=0.95)
+        det = ReplayDetector(buffer_seconds=1, fps=10, threshold=0.95,
+                             skip_recent_seconds=0.1)
         f1 = np.zeros((100, 100, 3), dtype=np.uint8)
         f2 = np.full((100, 100, 3), 255, dtype=np.uint8)
         det.is_replay(f1)
@@ -400,3 +458,83 @@ class TestDataExporter:
         path = Path(base).with_suffix(".csv")
         lines = path.read_text().strip().split("\n")
         assert len(lines) == 1  # header only
+
+
+# ── HTML report ──────────────────────────────────────────────────────
+
+
+class TestHTMLReport:
+    def test_generates_html(self, tmp_path: Path) -> None:
+        from src.report import generate_html_report
+
+        report = {
+            "frames_processed": 100,
+            "unique_tracks": 5,
+            "avg_players_per_frame": 4.2,
+            "players": [
+                {
+                    "track_id": 1, "team": 0,
+                    "most_common_action": "walking",
+                    "max_speed_mph": 3.5,
+                    "total_distance_yards": 45.2,
+                    "action_pcts": {"walking": 60.0, "jogging": 40.0},
+                },
+            ],
+            "stage_timings": {
+                "detect": {"total_ms": 500.0, "avg_ms": 50.0, "calls": 10},
+            },
+        }
+        pbp = tmp_path / "play_by_play.json"
+        pbp.write_text(json.dumps({"plays": []}))
+
+        out = tmp_path / "report.html"
+        result = generate_html_report(report, pbp, output_path=out)
+        assert result.exists()
+        html = result.read_text()
+        assert "Football Vision" in html
+        assert "#1" in html
+        assert "walking" in html
+
+    def test_with_thumbnail(self, tmp_path: Path) -> None:
+        from src.report import generate_html_report
+
+        report = {
+            "frames_processed": 10,
+            "unique_tracks": 0,
+            "avg_players_per_frame": 0,
+            "players": [],
+            "stage_timings": {},
+        }
+        pbp = tmp_path / "play_by_play.json"
+        pbp.write_text(json.dumps({"plays": []}))
+
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        out = tmp_path / "report.html"
+        result = generate_html_report(report, pbp, thumbnail_frame=frame,
+                                      output_path=out)
+        html = result.read_text()
+        assert "data:image/jpeg;base64," in html
+
+    def test_missing_pbp_file(self, tmp_path: Path) -> None:
+        from src.report import generate_html_report
+
+        report = {
+            "frames_processed": 0, "unique_tracks": 0,
+            "avg_players_per_frame": 0, "players": [],
+            "stage_timings": {},
+        }
+        out = tmp_path / "report.html"
+        result = generate_html_report(
+            report, tmp_path / "nonexistent.json", output_path=out,
+        )
+        assert result.exists()
+
+
+# ── Config device detection ──────────────────────────────────────────
+
+
+class TestConfigDevice:
+    def test_default_device_is_string(self) -> None:
+        from config import Config
+        cfg = Config()
+        assert cfg.device in ("cpu", "cuda", "mps")

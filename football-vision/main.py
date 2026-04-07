@@ -3,15 +3,6 @@
 
 Parses command-line arguments, builds a :class:`config.Config`, and
 orchestrates the full detect -> track -> classify -> annotate -> write loop.
-
-Usage::
-
-    python main.py --input match.mp4 --output output/annotated.mp4
-    python main.py --input match.mp4 --preview
-    python main.py --calibrate --input match.mp4
-    python main.py --input match.mp4 --frame-range 100 500
-    python main.py --input match.mp4 --half --detect-every-n 2
-    python main.py --input match.mp4 --output-format csv
 """
 
 from __future__ import annotations
@@ -22,6 +13,7 @@ import json
 import logging
 import math
 import os
+import platform
 import signal
 import sys
 import time
@@ -35,14 +27,19 @@ import numpy as np
 from config import Config
 from src.action_classifier import ActionClassifier, PlayerAction
 from src.annotator import FrameAnnotator
-from src.detection import PlayerDetector
+from src.detection import Detection, PlayerDetector
 from src.field_mapper import FieldMapper
+from src.play_state import PlayByPlayLogger, PlayState, PlayStateMachine
+from src.player_filter import PlayerFilter
+from src.report import generate_html_report
 from src.team_classifier import TeamClassifier
 from src.tracking import BALL_TRACK_ID, PlayerTracker, TrackedPlayer
 from src.utils import ensure_directory
 from src.video_io import VideoReader, VideoWriter
 
 logger = logging.getLogger("football-vision")
+
+_IS_MAC = sys.platform == "darwin"
 
 # ── Graceful shutdown flag ────────────────────────────────────────────
 
@@ -55,48 +52,163 @@ def _on_sigint(sig: int, frame: Any) -> None:  # noqa: ARG001
     logger.warning("Ctrl+C received — finishing current frame then saving.")
 
 
+# ── Preview helper (Mac-safe) ─────────────────────────────────────────
+
+class _PreviewWindow:
+    """Cross-platform preview window with matplotlib fallback for macOS."""
+
+    def __init__(self) -> None:
+        self._use_mpl = False
+        self._fig = None
+        self._ax = None
+        self._im = None
+        if _IS_MAC:
+            self._use_mpl = True
+
+    def show(self, frame: np.ndarray) -> bool:
+        """Display *frame*. Returns True if user pressed 'q' to quit."""
+        if self._use_mpl:
+            return self._show_mpl(frame)
+        return self._show_cv2(frame)
+
+    def _show_cv2(self, frame: np.ndarray) -> bool:
+        cv2.imshow("football-vision", frame)
+        return (cv2.waitKey(1) & 0xFF) == ord("q")
+
+    def _show_mpl(self, frame: np.ndarray) -> bool:
+        import matplotlib
+        matplotlib.use("TkAgg")
+        import matplotlib.pyplot as plt
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        if self._fig is None:
+            plt.ion()
+            self._fig, self._ax = plt.subplots(1, 1, figsize=(12, 7))
+            self._im = self._ax.imshow(rgb)
+            self._ax.axis("off")
+            self._fig.tight_layout(pad=0)
+            self._fig.canvas.mpl_connect("key_press_event", self._on_key)
+            self._quit_requested = False
+        else:
+            self._im.set_data(rgb)
+        self._fig.canvas.draw_idle()
+        self._fig.canvas.flush_events()
+        plt.pause(0.001)
+        return self._quit_requested
+
+    def _on_key(self, event: Any) -> None:
+        if event.key == "q":
+            self._quit_requested = True
+
+    def close(self) -> None:
+        if self._use_mpl:
+            import matplotlib.pyplot as plt
+            plt.close("all")
+        else:
+            cv2.destroyAllWindows()
+
+
 # ── CLI ───────────────────────────────────────────────────────────────
+
+_EPILOG = """
+examples:
+  # Basic analysis
+  python main.py --input game.mp4
+
+  # Fast mode on MacBook (~3x faster, slightly less accurate)
+  python main.py --input game.mp4 --fast
+
+  # Preview live, process frames 200–800
+  python main.py --input game.mp4 --preview --frame-range 200 800
+
+  # Export per-player CSV data + half-precision GPU inference
+  python main.py --input game.mp4 --half --output-format csv
+
+  # Calibrate field mapping interactively
+  python main.py --input game.mp4 --calibrate
+
+  # Define playing-field ROI to filter sideline detections
+  python main.py --input game.mp4 --set-roi
+
+  # Full debug run
+  python main.py --input game.mp4 --debug-filters --show-staff --log-level DEBUG
+"""
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Build the argument parser and return parsed arguments."""
     p = argparse.ArgumentParser(
-        description="football-vision: detect, track, and analyse "
-                    "players in broadcast football footage.",
+        prog="football-vision",
+        description=(
+            "Detect, track, and analyse players in broadcast football "
+            "footage.  Produces an annotated video, a JSON game report, "
+            "a play-by-play log, and an HTML summary dashboard."
+        ),
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--input", type=str, default=None,
-                   help="Input video path.")
-    p.add_argument("--output", type=str, default=None,
-                   help="Output annotated video path.")
-    p.add_argument("--model", type=str, default=None,
-                   help="YOLOv8 model checkpoint name or path.")
-    p.add_argument("--confidence", type=float, default=None,
-                   help="Minimum detection confidence.")
-    p.add_argument("--device", type=str, default=None,
-                   choices=["cpu", "cuda", "mps"],
-                   help="Compute device.")
-    p.add_argument("--calibrate", action="store_true",
-                   help="Run interactive field calibration, then exit.")
-    p.add_argument("--preview", action="store_true",
-                   help="Show annotated frames in a live window (q to quit).")
-    p.add_argument("--frame-range", nargs=2, type=int, default=None,
-                   metavar=("START", "END"),
-                   help="Process only frames START..END (inclusive).")
-    p.add_argument("--log-level", type=str, default="INFO",
-                   choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-                   help="Logging verbosity.")
-    p.add_argument("--half", action="store_true",
-                   help="Use FP16 (half-precision) inference on GPU.")
-    p.add_argument("--detect-every-n", type=int, default=None,
-                   metavar="N",
-                   help="Run detection every Nth frame; interpolate "
-                        "positions for skipped frames (default: 1).")
-    p.add_argument("--output-format", type=str, default=None,
-                   choices=["csv", "json"],
-                   help="Export per-frame per-player data as CSV or JSON-lines.")
-    p.add_argument("--roi-mask-top", type=float, default=None,
-                   help="Fraction of frame height to mask at the top (0.0–0.5).")
-    p.add_argument("--roi-mask-bottom", type=float, default=None,
-                   help="Fraction of frame height to mask at the bottom (0.0–0.5).")
+
+    g_io = p.add_argument_group("input / output")
+    g_io.add_argument("--input", type=str, default=None,
+                      help="Path to input video (default: sample.mp4).")
+    g_io.add_argument("--output", type=str, default=None,
+                      help="Path for annotated output video "
+                           "(default: output/annotated.mp4).")
+    g_io.add_argument("--output-format", type=str, default=None,
+                      choices=["csv", "json"],
+                      help="Also export per-frame per-player data "
+                           "as CSV or JSON-lines alongside the video.")
+
+    g_model = p.add_argument_group("model & device")
+    g_model.add_argument("--model", type=str, default=None,
+                         help="YOLOv8 checkpoint name or path "
+                              "(default: yolov8x.pt).")
+    g_model.add_argument("--confidence", type=float, default=None,
+                         help="Minimum detection confidence (default: 0.35).")
+    g_model.add_argument("--device", type=str, default=None,
+                         choices=["cpu", "cuda", "mps"],
+                         help="Compute device.  Auto-detected if omitted "
+                              "(CUDA > MPS > CPU).")
+    g_model.add_argument("--half", action="store_true",
+                         help="Use FP16 half-precision on GPU.")
+
+    g_perf = p.add_argument_group("performance")
+    g_perf.add_argument("--fast", action="store_true",
+                        help="Fast mode: yolov8m model, every-3rd-frame "
+                             "detection, no pose estimation.  ~3x faster.")
+    g_perf.add_argument("--detect-every-n", type=int, default=None,
+                        metavar="N",
+                        help="Run detection every Nth frame and "
+                             "interpolate skipped frames (default: 1).")
+
+    g_view = p.add_argument_group("preview & range")
+    g_view.add_argument("--preview", action="store_true",
+                        help="Show annotated frames in a live window "
+                             "(press q to quit).  Uses matplotlib on macOS.")
+    g_view.add_argument("--frame-range", nargs=2, type=int, default=None,
+                        metavar=("START", "END"),
+                        help="Process only frames START..END (inclusive).")
+
+    g_cal = p.add_argument_group("calibration & ROI")
+    g_cal.add_argument("--calibrate", action="store_true",
+                       help="Run interactive field calibration, then exit.")
+    g_cal.add_argument("--set-roi", action="store_true",
+                       help="Interactively define a field ROI polygon, "
+                            "save to roi.json, then exit.")
+    g_cal.add_argument("--roi-mask-top", type=float, default=None,
+                       help="Fraction of frame height to mask at the top.")
+    g_cal.add_argument("--roi-mask-bottom", type=float, default=None,
+                       help="Fraction of frame height to mask at the bottom.")
+
+    g_disp = p.add_argument_group("display & debug")
+    g_disp.add_argument("--debug-filters", action="store_true",
+                        help="Draw rejected detections as grey boxes.")
+    g_disp.add_argument("--show-staff", action="store_true",
+                        help="Annotate staff/coaches (normally hidden).")
+    g_disp.add_argument("--log-level", type=str, default="INFO",
+                        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+                        help="Console logging verbosity (default: INFO).")
+
     return p.parse_args(argv)
 
 
@@ -123,6 +235,15 @@ def build_config(args: argparse.Namespace) -> Config:
         overrides["roi_mask_top"] = args.roi_mask_top
     if getattr(args, "roi_mask_bottom", None) is not None:
         overrides["roi_mask_bottom"] = args.roi_mask_bottom
+    if getattr(args, "debug_filters", False):
+        overrides["debug_filters"] = True
+    if getattr(args, "show_staff", False):
+        overrides["show_staff"] = True
+    if getattr(args, "fast", False):
+        overrides["fast_mode"] = True
+        overrides["yolo_model"] = overrides.get("yolo_model", "yolov8m.pt")
+        overrides["detect_every_n"] = overrides.get("detect_every_n", 3)
+        overrides["use_pose_estimation"] = False
     return Config(**overrides)
 
 
@@ -167,48 +288,39 @@ class StageTimer:
 # ── Replay detector ──────────────────────────────────────────────────
 
 class ReplayDetector:
-    """Detect instant-replay segments via frame similarity.
-
-    Compares a downsampled grayscale hash of each frame against a
-    rolling buffer of recent frames.  When the normalised correlation
-    exceeds ``threshold``, the frame is flagged as a likely replay.
-    """
+    """Detect instant-replay segments via frame similarity."""
 
     def __init__(
         self,
         buffer_seconds: float = 5.0,
         fps: float = 30.0,
         threshold: float = 0.97,
+        skip_recent_seconds: float = 1.0,
     ) -> None:
         buf_len = max(1, int(buffer_seconds * fps))
         self._buffer: deque[np.ndarray] = deque(maxlen=buf_len)
         self._threshold = threshold
+        self._skip_recent = max(1, int(skip_recent_seconds * fps))
         self._small_size: tuple[int, int] = (64, 36)
 
     def _fingerprint(self, frame: np.ndarray) -> np.ndarray:
-        """Create a small grayscale thumbnail for fast comparison."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         return cv2.resize(gray, self._small_size, interpolation=cv2.INTER_AREA)
 
     def is_replay(self, frame: np.ndarray) -> bool:
-        """Check whether *frame* is a replay of a recently seen frame.
-
-        The frame is always added to the buffer regardless of the result.
-        """
         fp = self._fingerprint(frame)
-
-        for stored in self._buffer:
-            score = self._similarity(fp, stored)
-            if score >= self._threshold:
-                self._buffer.append(fp)
-                return True
-
+        compare_end = len(self._buffer) - self._skip_recent
+        if compare_end > 0:
+            for i in range(compare_end):
+                score = self._similarity(fp, self._buffer[i])
+                if score >= self._threshold:
+                    self._buffer.append(fp)
+                    return True
         self._buffer.append(fp)
         return False
 
     @staticmethod
     def _similarity(a: np.ndarray, b: np.ndarray) -> float:
-        """Normalised cross-correlation between two fingerprints."""
         a_f = a.astype(np.float32).ravel()
         b_f = b.astype(np.float32).ravel()
         norm_a = np.linalg.norm(a_f)
@@ -250,7 +362,6 @@ class DataExporter:
         actions: dict[int, PlayerAction],
         field_positions: dict[int, tuple[float, float]],
     ) -> None:
-        """Write one row per tracked player for this frame."""
         ts = frame_idx / fps if fps > 0 else 0.0
         for tp in tracks:
             if tp.track_id == BALL_TRACK_ID or not tp.is_active:
@@ -279,7 +390,6 @@ class DataExporter:
                 self._writer.writerow([row[k] for k in self._CSV_HEADER])
 
     def close(self) -> None:
-        """Flush and close the output file."""
         self._file.close()
         logger.info("Data export closed: %s", self._path)
 
@@ -305,7 +415,6 @@ class PipelineStats:
         actions: dict[int, PlayerAction],
         field_positions: dict[int, tuple[float, float]],
     ) -> None:
-        """Record stats from one processed frame."""
         player_tracks = [
             t for t in tracks if t.track_id != BALL_TRACK_ID and t.is_active
         ]
@@ -331,7 +440,6 @@ class PipelineStats:
                 self.track_positions[tid].append(fp)
 
     def build_report(self) -> dict[str, Any]:
-        """Compile aggregate statistics into a JSON-serializable dict."""
         avg_visible = (
             sum(self.players_per_frame) / len(self.players_per_frame)
             if self.players_per_frame else 0
@@ -345,6 +453,16 @@ class PipelineStats:
             team_mode = Counter(teams).most_common(1)
             speeds = self.track_speeds.get(tid, [])
             positions = self.track_positions.get(tid, [])
+
+            # Action breakdown percentages
+            action_pcts: dict[str, float] = {}
+            if acts:
+                act_counts = Counter(acts)
+                total = len(acts)
+                action_pcts = {
+                    a: round(100.0 * c / total, 1)
+                    for a, c in act_counts.most_common()
+                }
 
             total_dist: float | None = None
             if len(positions) >= 2:
@@ -362,6 +480,7 @@ class PipelineStats:
                 "most_common_action": most_common[0][0] if most_common else None,
                 "max_speed_mph": round(max(speeds), 1) if speeds else None,
                 "total_distance_yards": round(total_dist, 1) if total_dist is not None else None,
+                "action_pcts": action_pcts,
             })
 
         return {
@@ -379,16 +498,6 @@ def _interpolate_tracks(
     next_tracks: list[TrackedPlayer],
     alpha: float,
 ) -> list[TrackedPlayer]:
-    """Linearly interpolate positions between two keyframes.
-
-    Args:
-        prev_tracks: Tracks from the previous detection frame.
-        next_tracks: Tracks from the next detection frame.
-        alpha:       Interpolation factor in ``[0, 1]``.
-
-    Returns:
-        Interpolated track list (shallow copies with updated positions).
-    """
     next_map = {t.track_id: t for t in next_tracks}
     prev_map = {t.track_id: t for t in prev_tracks}
 
@@ -423,6 +532,44 @@ def _interpolate_tracks(
     return result
 
 
+# ── Logging setup ─────────────────────────────────────────────────────
+
+def _setup_logging(console_level: str, log_dir: str = "output") -> None:
+    """Configure root logger: console (tqdm-friendly) + file (detailed)."""
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+
+    # File handler — always DEBUG
+    log_path = Path(log_dir) / "run.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(str(log_path), mode="w")
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter(
+        "%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    ))
+    root.addHandler(fh)
+
+    # Console handler — user-chosen level, but WARNING+ during the tqdm
+    # progress bar section (managed by callers via _mute_console / _unmute)
+    ch = logging.StreamHandler(sys.stderr)
+    ch.setLevel(getattr(logging, console_level, logging.INFO))
+    ch.setFormatter(logging.Formatter(
+        "%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    ))
+    ch.name = "console"
+    root.addHandler(ch)
+
+
+def _set_console_level(level: int) -> None:
+    """Change the console handler's level (to suppress during tqdm)."""
+    for h in logging.getLogger().handlers:
+        if getattr(h, "name", None) == "console":
+            h.setLevel(level)
+            break
+
+
 # ── Pipeline ──────────────────────────────────────────────────────────
 
 def run_pipeline(
@@ -431,18 +578,34 @@ def run_pipeline(
     preview: bool = False,
     frame_range: tuple[int, int] | None = None,
 ) -> None:
-    """Execute the full video-processing pipeline.
+    """Execute the full video-processing pipeline."""
+    from tqdm import tqdm
 
-    Args:
-        config:      Fully-resolved pipeline configuration.
-        preview:     Show a live OpenCV window.
-        frame_range: ``(start, end)`` inclusive frame indices, or
-                     ``None`` for the entire video.
-    """
     global _interrupted  # noqa: PLW0603
     signal.signal(signal.SIGINT, _on_sigint)
 
+    # ── 0. Pre-flight checks ─────────────────────────────────────
+    video_path = Path(config.input_video_path)
+    if not video_path.exists():
+        print(
+            f"\nError: Could not find '{config.input_video_path}'.\n"
+            "Place your football video in the project root or use "
+            "--input path/to/video.mp4\n",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not Path(config.roi_path).exists() and config.use_roi_filter:
+        print(
+            "Tip: Run with --set-roi to define the playing field and "
+            "filter out sideline detections.",
+            file=sys.stderr,
+        )
+
     # ── 1. Load model ─────────────────────────────────────────────
+    if config.fast_mode:
+        logger.info("FAST MODE: model=%s  detect_every_n=%d  pose=off",
+                     config.yolo_model, config.detect_every_n)
     logger.info("Loading detector model …")
     try:
         detector = PlayerDetector(config)
@@ -456,10 +619,15 @@ def run_pipeline(
     action_clf = ActionClassifier(config)
     field_mapper = FieldMapper(config)
     annotator = FrameAnnotator(config)
+    player_filter = PlayerFilter(config)
     stats = PipelineStats()
     timer = StageTimer()
 
+    play_sm = PlayStateMachine(fps=config.video_fps)
+    play_logger = PlayByPlayLogger(fps=config.video_fps)
+
     field_mapper.load_calibration()
+    player_filter.load_roi(config.roi_path)
 
     replay_det: ReplayDetector | None = None
     if config.replay_detection:
@@ -467,6 +635,7 @@ def run_pipeline(
             buffer_seconds=config.replay_buffer_seconds,
             fps=config.video_fps,
             threshold=config.replay_similarity_threshold,
+            skip_recent_seconds=config.replay_skip_recent_seconds,
         )
 
     exporter: DataExporter | None = None
@@ -475,6 +644,10 @@ def run_pipeline(
             Path(config.output_video_path).with_suffix("")
         ) + "_data"
         exporter = DataExporter(export_base, config.output_format)
+
+    preview_win: _PreviewWindow | None = None
+    if preview:
+        preview_win = _PreviewWindow()
 
     # ── 3. Open video I/O ─────────────────────────────────────────
     reader = VideoReader(config.input_video_path)
@@ -487,6 +660,7 @@ def run_pipeline(
 
     start_frame = frame_range[0] if frame_range else 0
     end_frame = frame_range[1] if frame_range else reader.frame_count - 1
+    total_frames = end_frame - start_frame + 1
 
     detect_n = max(1, config.detect_every_n)
 
@@ -498,16 +672,29 @@ def run_pipeline(
         detect_n, config.use_fp16,
     )
 
-    # ── 4. Frame loop ─────────────────────────────────────────────
+    # ── 4. Frame loop (tqdm progress bar) ─────────────────────────
     wall_start = time.monotonic()
     frame_idx = -1
 
     last_det_tracks: list[TrackedPlayer] = []
+    last_rejected: list[Detection] = []
     last_team_labels: dict[int, int] = {}
     last_actions: dict[int, PlayerAction] = {}
     last_field_positions: dict[int, tuple[float, float]] = {}
     last_ball_track: TrackedPlayer | None = None
     frames_since_detect: int = 0
+    first_annotated_frame: np.ndarray | None = None
+
+    # Suppress INFO-level console logs during tqdm to keep the bar clean
+    _set_console_level(logging.WARNING)
+
+    pbar = tqdm(
+        total=total_frames,
+        desc="Processing",
+        unit="frame",
+        dynamic_ncols=True,
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]",
+    )
 
     try:
         for frame in reader.frames():
@@ -525,6 +712,7 @@ def run_pipeline(
                 if replay_det is not None and replay_det.is_replay(frame):
                     logger.debug("Frame %d looks like a replay — skipping.", frame_idx)
                     writer.write(frame)
+                    pbar.update(1)
                     continue
 
                 is_detection_frame = (frames_since_detect % detect_n == 0)
@@ -536,10 +724,18 @@ def run_pipeline(
                     persons, balls = detector.detect(frame)
                     timer.stop("detect")
 
+                    # ── Player filtering ──────────────────────
+                    timer.start()
+                    persons, rejected_dets = player_filter.filter_detections(
+                        persons, frame,
+                    )
+                    timer.stop("filter")
+
                     # ── Tracking ──────────────────────────────
                     timer.start()
                     active_tracks = tracker.update(
                         persons, balls, frame_shape=frame.shape,
+                        frame=frame,
                     )
                     ball_track = tracker.get_track(BALL_TRACK_ID)
                     player_tracks = [
@@ -548,28 +744,63 @@ def run_pipeline(
                     ]
                     timer.stop("track")
 
+                    # ── Motion filter update ──────────────────
+                    player_filter.update_motion_filter(player_tracks)
+
+                    visible_tracks = [
+                        t for t in active_tracks
+                        if not player_filter.is_sideline(t.track_id)
+                    ]
+
                     # ── Team classification ───────────────────
                     timer.start()
-                    team_labels = team_clf.classify_teams(active_tracks, frame)
+                    team_labels = team_clf.classify_teams(visible_tracks, frame)
                     if team_clf.is_fitted:
                         annotator.set_team_colors(team_clf.get_team_colors())
                     timer.stop("team_classify")
 
+                    if not config.show_staff:
+                        visible_tracks = [
+                            t for t in visible_tracks
+                            if team_labels.get(t.track_id, -1) != -2
+                        ]
+
+                    # ── Play state machine ────────────────────
+                    old_play_state = play_sm.state
+                    play_sm.update(visible_tracks, frame_idx)
+                    if play_sm.state != old_play_state:
+                        play_logger.on_state_change(
+                            old_play_state, play_sm.state, frame_idx,
+                        )
+
                     # ── Action classification ─────────────────
                     timer.start()
                     actions = action_clf.classify(
-                        active_tracks,
+                        visible_tracks,
                         ball_track=ball_track,
                         frame=frame,
                         pixels_per_yard=field_mapper.pixels_per_yard,
+                        team_labels=team_labels,
+                        is_live_play=play_sm.is_live,
                     )
                     timer.stop("action_classify")
+
+                    # ── Play-by-play logging ──────────────────
+                    if play_sm.is_live:
+                        play_logger.update(
+                            frame_idx, actions, ball_track,
+                            visible_tracks, team_labels,
+                        )
 
                     # ── Field mapping ─────────────────────────
                     timer.start()
                     field_positions: dict[int, tuple[float, float]] = {}
+                    visible_players = [
+                        t for t in visible_tracks
+                        if t.track_id != BALL_TRACK_ID
+                    ]
                     if field_mapper.is_calibrated:
-                        for tp in player_tracks:
+                        for tp in visible_players:
                             fp = field_mapper.map_point(*tp.center)
                             if fp is not None:
                                 field_positions[tp.track_id] = fp
@@ -579,7 +810,8 @@ def run_pipeline(
                                 field_positions[BALL_TRACK_ID] = bp
                     timer.stop("field_map")
 
-                    last_det_tracks = active_tracks
+                    last_det_tracks = visible_tracks
+                    last_rejected = rejected_dets
                     last_team_labels = team_labels
                     last_actions = actions
                     last_field_positions = field_positions
@@ -591,10 +823,12 @@ def run_pipeline(
                     active_tracks = _interpolate_tracks(
                         last_det_tracks, last_det_tracks, alpha,
                     )
+                    visible_tracks = active_tracks
                     player_tracks = [
-                        t for t in active_tracks
+                        t for t in visible_tracks
                         if t.track_id != BALL_TRACK_ID
                     ]
+                    rejected_dets = last_rejected
                     team_labels = last_team_labels
                     actions = last_actions
                     field_positions = last_field_positions
@@ -604,14 +838,29 @@ def run_pipeline(
                 timer.start()
                 annotated = annotator.annotate(
                     frame,
-                    tracks=active_tracks,
+                    tracks=visible_tracks,
                     team_labels=team_labels,
                     actions=actions,
                     ball_track=ball_track,
                     field_positions=field_positions or None,
                     frame_number=frame_idx,
                 )
+
+                if config.debug_filters and rejected_dets:
+                    annotated = annotator.draw_rejected(
+                        annotated,
+                        rejected_dets,
+                        sideline_ids=player_filter.sideline_ids,
+                        tracks=player_tracks,
+                    )
+
+                if config.show_play_state:
+                    annotator.draw_play_state(annotated, play_sm.state.value)
+
                 timer.stop("annotate")
+
+                if first_annotated_frame is None:
+                    first_annotated_frame = annotated.copy()
 
                 writer.write(annotated)
 
@@ -623,9 +872,8 @@ def run_pipeline(
                         team_labels, actions, field_positions,
                     )
 
-                if preview:
-                    cv2.imshow("football-vision", annotated)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                if preview_win is not None:
+                    if preview_win.show(annotated):
                         logger.info("Preview quit requested.")
                         break
 
@@ -633,7 +881,9 @@ def run_pipeline(
                 logger.exception("Error processing frame %d — skipping.", frame_idx)
                 continue
 
-            # ── progress log every 30 frames ──────────────────
+            pbar.update(1)
+
+            # Detailed progress to log file every 30 frames
             if stats.frames_processed % 30 == 0:
                 elapsed = time.monotonic() - wall_start
                 proc_fps = stats.frames_processed / elapsed if elapsed > 0 else 0
@@ -646,13 +896,16 @@ def run_pipeline(
                 )
 
     finally:
+        pbar.close()
+        _set_console_level(logging.DEBUG)
+
         # ── 5. Cleanup ────────────────────────────────────────────
         writer.release()
         reader.release()
         if exporter is not None:
             exporter.close()
-        if preview:
-            cv2.destroyAllWindows()
+        if preview_win is not None:
+            preview_win.close()
 
         # ── 6. Report ─────────────────────────────────────────────
         report = stats.build_report()
@@ -662,6 +915,22 @@ def run_pipeline(
         report_path = Path(config.output_video_path).parent / "game_report.json"
         report_path.write_text(json.dumps(report, indent=2))
         logger.info("Report saved to %s", report_path)
+
+        pbp_path = Path(config.output_video_path).parent / "play_by_play.json"
+        play_logger.save(pbp_path)
+
+        # ── 7. HTML dashboard ─────────────────────────────────────
+        html_path = Path(config.output_video_path).parent / "report.html"
+        try:
+            generate_html_report(
+                report=report,
+                play_by_play_path=pbp_path,
+                thumbnail_frame=first_annotated_frame,
+                output_path=html_path,
+            )
+            print(f"\nHTML report: {html_path}")
+        except Exception:
+            logger.exception("Failed to generate HTML report.")
 
 
 def _print_report(report: dict[str, Any]) -> None:
@@ -677,7 +946,12 @@ def _print_report(report: dict[str, Any]) -> None:
     for p in report.get("players", []):
         parts = [f"  Track #{p['track_id']:>3d}"]
         if p["team"] is not None:
-            label = "Ref" if p["team"] == -1 else f"Team {p['team']}"
+            if p["team"] == -1:
+                label = "Ref"
+            elif p["team"] == -2:
+                label = "Staff"
+            else:
+                label = f"Team {p['team']}"
             parts.append(f"  {label:<8s}")
         else:
             parts.append(f"  {'?':<8s}")
@@ -707,18 +981,41 @@ def main() -> None:
     """Parse CLI arguments and launch the pipeline."""
     args = parse_args()
 
-    logging.basicConfig(
-        level=getattr(logging, args.log_level),
-        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    _setup_logging(args.log_level)
 
     config = build_config(args)
+
+    # Device advisory messages
+    if config.device == "cpu" and args.device is None:
+        import torch
+        if not torch.cuda.is_available():
+            mps_ok = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+            if not mps_ok:
+                print(
+                    "\nNote: No GPU detected, running on CPU. "
+                    "This will be slow. Expect ~3 FPS.\n",
+                    file=sys.stderr,
+                )
+
+    if config.fast_mode:
+        print(
+            f"Fast mode enabled: model={config.yolo_model}, "
+            f"detect_every_n={config.detect_every_n}, pose=off. "
+            "Expect ~3x speed improvement.",
+            file=sys.stderr,
+        )
 
     if args.calibrate:
         FieldMapper.run_interactive_calibration(
             video_path=config.input_video_path,
             output_json=config.calibration_path,
+        )
+        return
+
+    if getattr(args, "set_roi", False):
+        PlayerFilter.run_interactive_roi(
+            video_path=config.input_video_path,
+            output_json=config.roi_path,
         )
         return
 
