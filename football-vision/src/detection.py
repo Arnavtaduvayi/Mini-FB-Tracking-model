@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# COCO dataset class IDs for filtering YOLO detections to football-relevant objects
 COCO_PERSON_ID = 0
 COCO_SPORTS_BALL_ID = 32
 
@@ -68,6 +69,7 @@ class PlayerDetector:
                 threshold, IoU threshold, and device are read from here.
     """
 
+    # Only detect people and sports balls from the full COCO class set
     _INTERESTED_CLASSES: set[int] = {COCO_PERSON_ID, COCO_SPORTS_BALL_ID}
 
     def __init__(self, config: Config) -> None:
@@ -81,6 +83,7 @@ class PlayerDetector:
         """
         self.config = config
         self._model = None
+        # FP16 half-precision only works on GPU; disable it for CPU inference
         self._use_fp16: bool = config.use_fp16 and config.device != "cpu"
         self.load_model()
 
@@ -91,6 +94,7 @@ class PlayerDetector:
         value is a bare filename (e.g. ``"yolov8x.pt"``), Ultralytics
         will auto-download it on first use.
         """
+        # Lazy import to avoid loading ultralytics until actually needed
         from ultralytics import YOLO
 
         model_path = self.config.yolo_model
@@ -209,10 +213,13 @@ class PlayerDetector:
         boxes = result.boxes  # type: ignore[attr-defined]
         names = result.names  # type: ignore[attr-defined]
 
+        # Move tensors from GPU to CPU and convert to numpy for processing
         xyxy = boxes.xyxy.cpu().numpy()
         confs = boxes.conf.cpu().numpy()
         cls_ids = boxes.cls.cpu().numpy().astype(int)
 
+        # ROI masking: ignore detections near the top/bottom edges of the frame
+        # (e.g. scoreboard overlays, crowd behind the goal)
         roi_top: float = 0.0
         roi_bottom: float = float("inf")
         if frame_height is not None and frame_height > 0:
@@ -223,6 +230,7 @@ class PlayerDetector:
         balls: list[Detection] = []
 
         for bbox_arr, conf, cid in zip(xyxy, confs, cls_ids):
+            # Use the vertical center of the bbox to decide ROI membership
             cy = (float(bbox_arr[1]) + float(bbox_arr[3])) / 2.0
             if cy < roi_top or cy > roi_bottom:
                 continue
