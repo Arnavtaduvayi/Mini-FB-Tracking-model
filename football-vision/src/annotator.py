@@ -25,21 +25,24 @@ logger = logging.getLogger(__name__)
 
 # ── Colour constants (BGR) ────────────────────────────────────────────
 
+# Default BGR colours assigned to each role/team. These are used for bounding
+# boxes, legend swatches, and mini-map dots unless overridden at runtime.
 _TEAM_DEFAULTS_BGR: dict[int, tuple[int, int, int]] = {
     0: (51, 102, 255),    # team 0 — orange-red
     1: (255, 102, 51),    # team 1 — blue
     -1: (0, 255, 255),    # referee — yellow
     -2: (128, 128, 128),  # staff / coach — grey
 }
-_UNKNOWN_BGR = (160, 160, 160)
-_BALL_BGR = (0, 165, 255)
-_MINIMAP_BG_BGR = (34, 90, 34)
-_MINIMAP_LINE_BGR = (200, 200, 200)
-_TEXT_BGR = (255, 255, 255)
-_SHADOW_BGR = (0, 0, 0)
+_UNKNOWN_BGR = (160, 160, 160)       # fallback for unclassified players
+_BALL_BGR = (0, 165, 255)            # orange circle for the ball
+_MINIMAP_BG_BGR = (34, 90, 34)       # dark green field background
+_MINIMAP_LINE_BGR = (200, 200, 200)  # yard-line colour on mini-map
+_TEXT_BGR = (255, 255, 255)           # white text
+_SHADOW_BGR = (0, 0, 0)              # black shadow behind text for readability
 
 
 def _bgr_to_sv(bgr: tuple[int, int, int]) -> sv.Color:
+    """Convert a BGR tuple (OpenCV convention) to a supervision Color (RGB)."""
     return sv.Color(r=bgr[2], g=bgr[1], b=bgr[0])
 
 
@@ -57,6 +60,8 @@ class FrameAnnotator:
         self.config = config
         self._team_colors: dict[int, tuple[int, int, int]] = dict(_TEAM_DEFAULTS_BGR)
 
+        # Build a colour palette that supervision annotators index into.
+        # The palette order must match _team_to_palette_idx() mapping.
         palette = sv.ColorPalette([
             _bgr_to_sv(_TEAM_DEFAULTS_BGR.get(-1, _UNKNOWN_BGR)),  # idx 0 → referee
             _bgr_to_sv(_TEAM_DEFAULTS_BGR.get(0, _UNKNOWN_BGR)),   # idx 1 → team 0
@@ -65,19 +70,23 @@ class FrameAnnotator:
             _bgr_to_sv(_TEAM_DEFAULTS_BGR.get(-2, _UNKNOWN_BGR)),  # idx 4 → staff
         ])
 
+        # Bounding box drawer — colours chosen by team/class assignment
         self._box_ann = sv.BoxAnnotator(
             color=palette, thickness=2, color_lookup=sv.ColorLookup.CLASS,
         )
+        # Label above each box showing track ID (and role prefix for refs/staff)
         self._id_label = sv.LabelAnnotator(
             color=palette, text_position=sv.Position.TOP_CENTER,
             text_padding=5, text_scale=0.45, text_thickness=1,
             color_lookup=sv.ColorLookup.CLASS,
         )
+        # Label below each box showing the classified action and speed
         self._action_label = sv.LabelAnnotator(
             color=palette, text_position=sv.Position.BOTTOM_CENTER,
             text_padding=5, text_scale=0.35, text_thickness=1,
             color_lookup=sv.ColorLookup.CLASS,
         )
+        # Draws a fading trail behind each tracked player
         self._trace_ann = sv.TraceAnnotator(
             color=palette, trace_length=config.trail_length,
             thickness=2, color_lookup=sv.ColorLookup.CLASS,
@@ -94,6 +103,7 @@ class FrameAnnotator:
             colors: ``{team_id: (B, G, R)}``.
         """
         self._team_colors.update(colors)
+        # Rebuild all annotators so they pick up the new colour palette
         palette = sv.ColorPalette([
             _bgr_to_sv(self._team_colors.get(-1, _UNKNOWN_BGR)),
             _bgr_to_sv(self._team_colors.get(0, _UNKNOWN_BGR)),
@@ -148,18 +158,23 @@ class FrameAnnotator:
         if actions is None:
             actions = {}
 
+        # Separate players from the ball track; only annotate active tracks
         player_tracks = [
             t for t in tracks if t.track_id != BALL_TRACK_ID and t.is_active
         ]
 
         if player_tracks:
+            # Convert our TrackedPlayer list into a supervision Detections object
             dets = self._build_detections(player_tracks, team_labels)
 
+            # Layer 1: movement trails (drawn first so boxes sit on top)
             if self.config.show_trails:
                 frame = self._trace_ann.annotate(scene=frame, detections=dets)
 
+            # Layer 2: bounding boxes around each player
             frame = self._box_ann.annotate(scene=frame, detections=dets)
 
+            # Layer 3: ID labels above each box (prefixed with role for non-players)
             id_labels = []
             for t in player_tracks:
                 tid = team_labels.get(t.track_id, -1)
@@ -173,20 +188,25 @@ class FrameAnnotator:
                 scene=frame, detections=dets, labels=id_labels,
             )
 
+            # Layer 4: action/speed labels below each box (optional)
             if self.config.show_actions:
                 act_labels = self._action_labels(player_tracks, actions)
                 frame = self._action_label.annotate(
                     scene=frame, detections=dets, labels=act_labels,
                 )
 
+        # Draw the ball as a distinctive circle+label so it's easy to spot
         if ball_track is not None and ball_track.is_active:
             self._draw_ball(frame, ball_track)
 
+        # Top-left legend showing team colours and player counts
         if self.config.show_legend:
             self._draw_legend(frame, team_labels)
 
+        # Top-right frame counter and timestamp
         self._draw_frame_info(frame, frame_number)
 
+        # Bottom-right overhead mini-map with player dot positions
         if self.config.show_minimap and field_positions:
             self._draw_minimap(frame, field_positions, team_labels)
 
@@ -203,14 +223,16 @@ class FrameAnnotator:
             frame:       BGR image (modified in-place).
             state_label: Text like ``"PRE_SNAP"`` or ``"LIVE_PLAY"``.
         """
+        # Each play state gets a distinct background colour for quick visual cues
         color_map: dict[str, tuple[int, int, int]] = {
-            "PRE_SNAP": (0, 200, 200),
-            "LIVE_PLAY": (0, 200, 0),
-            "PLAY_OVER": (0, 0, 200),
-            "BETWEEN_PLAYS": (160, 160, 160),
+            "PRE_SNAP": (0, 200, 200),       # cyan — formation setup
+            "LIVE_PLAY": (0, 200, 0),         # green — action in progress
+            "PLAY_OVER": (0, 0, 200),         # red — play ended
+            "BETWEEN_PLAYS": (160, 160, 160), # grey — downtime
         }
         bg = color_map.get(state_label, (160, 160, 160))
 
+        # Measure text size to centre the badge horizontally on the frame
         (tw, th), _ = cv2.getTextSize(
             state_label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2,
         )
@@ -222,9 +244,11 @@ class FrameAnnotator:
         x2 = cx + tw // 2 + pad
         y2 = y1 + th + pad * 2
 
+        # Semi-transparent filled rectangle as badge background
         overlay = frame.copy()
         cv2.rectangle(overlay, (x1, y1), (x2, y2), bg, -1)
         cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
+        # Solid border on top of the blended background
         cv2.rectangle(frame, (x1, y1), (x2, y2), bg, 2)
         cv2.putText(
             frame, state_label,
@@ -281,6 +305,7 @@ class FrameAnnotator:
             if pa is None:
                 labels.append("")
                 continue
+            # Combine action name with optional speed, e.g. "Sprint · 14 mph"
             parts = [pa.primary_action]
             if self.config.show_speed and pa.speed_mph is not None:
                 parts.append(f"{pa.speed_mph:.0f} mph")
@@ -293,9 +318,10 @@ class FrameAnnotator:
 
     @staticmethod
     def _draw_ball(frame: np.ndarray, ball: TrackedPlayer) -> None:
+        """Draw a target-style marker (outer ring + filled dot) at the ball position."""
         cx, cy = int(ball.center[0]), int(ball.center[1])
-        cv2.circle(frame, (cx, cy), 12, _BALL_BGR, 2)
-        cv2.circle(frame, (cx, cy), 4, _BALL_BGR, -1)
+        cv2.circle(frame, (cx, cy), 12, _BALL_BGR, 2)   # outer ring
+        cv2.circle(frame, (cx, cy), 4, _BALL_BGR, -1)    # filled centre dot
         cv2.putText(
             frame, "BALL", (cx + 14, cy + 4),
             cv2.FONT_HERSHEY_SIMPLEX, 0.45, _BALL_BGR, 1, cv2.LINE_AA,
@@ -310,11 +336,13 @@ class FrameAnnotator:
         frame: np.ndarray,
         team_labels: dict[int, int],
     ) -> None:
+        """Draw a colour-coded legend with player counts for each team/role."""
+        # Tally how many players belong to each team/role
         counts: dict[int, int] = {}
         for tid in team_labels.values():
             counts[tid] = counts.get(tid, 0) + 1
 
-        x0, y0 = 10, 10
+        x0, y0 = 10, 10  # starting position for the legend stack
         for team_id in sorted(counts):
             color = self._team_colors.get(team_id, _UNKNOWN_BGR)
             if team_id == -1:
@@ -336,17 +364,20 @@ class FrameAnnotator:
     # ------------------------------------------------------------------
 
     def _draw_frame_info(self, frame: np.ndarray, frame_number: int) -> None:
+        """Show frame number and MM:SS.ss timestamp in the top-right corner."""
         fps = self.config.video_fps
         secs = frame_number / fps if fps > 0 else 0
         mins, secs = divmod(secs, 60)
         text = f"Frame {frame_number}  {int(mins):02d}:{secs:05.2f}"
 
+        # Position the text right-aligned with a small margin
         (tw, th), _ = cv2.getTextSize(
             text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1,
         )
         h, w = frame.shape[:2]
         x = w - tw - 12
         y = 22
+        # Draw black shadow first, then white text on top for contrast
         cv2.putText(
             frame, text, (x + 1, y + 1),
             cv2.FONT_HERSHEY_SIMPLEX, 0.45, _SHADOW_BGR, 2, cv2.LINE_AA,
@@ -370,12 +401,13 @@ class FrameAnnotator:
         mh = self.config.minimap_height
         margin = 4
 
+        # Create a blank green rectangle representing the football field
         minimap = np.full((mh, mw, 3), _MINIMAP_BG_BGR, dtype=np.uint8)
 
         fw = self.config.field_width_yards
         fh = self.config.field_height_yards
 
-        # yard lines every 10 yards
+        # Draw vertical yard lines every 10 yards and a border rectangle
         for yd in range(0, int(fw) + 1, 10):
             mx = int(yd / fw * (mw - 2 * margin)) + margin
             cv2.line(minimap, (mx, margin), (mx, mh - margin),
@@ -383,7 +415,9 @@ class FrameAnnotator:
         cv2.rectangle(minimap, (margin, margin), (mw - margin, mh - margin),
                       _MINIMAP_LINE_BGR, 1)
 
+        # Plot each tracked entity as a coloured dot on the mini-map
         for tid, (yx, yy) in field_positions.items():
+            # Normalise yard coordinates to mini-map pixel coordinates
             mx = int(np.clip(yx / fw, 0, 1) * (mw - 2 * margin)) + margin
             my = int(np.clip(yy / fh, 0, 1) * (mh - 2 * margin)) + margin
             team_id = team_labels.get(tid, -2)
@@ -394,6 +428,7 @@ class FrameAnnotator:
                 color = self._team_colors.get(team_id, _UNKNOWN_BGR)
                 cv2.circle(minimap, (mx, my), 4, color, -1)
 
+        # Paste the mini-map onto the bottom-right corner of the main frame
         h, w = frame.shape[:2]
         x1 = w - mw - 10
         y1 = h - mh - 10
@@ -423,6 +458,7 @@ class FrameAnnotator:
         Returns:
             The annotated frame.
         """
+        # First pass: draw filled grey rectangles on a copy for blending
         overlay = frame.copy()
 
         for det in rejected:
@@ -432,8 +468,10 @@ class FrameAnnotator:
             )
             cv2.rectangle(overlay, (x1, y1), (x2, y2), (128, 128, 128), -1)
 
+        # Blend at 35% opacity so the underlying frame is still visible
         cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
 
+        # Second pass: draw thin grey border and red "X" marker on each rejection
         for det in rejected:
             x1, y1, x2, y2 = (
                 int(det.bbox[0]), int(det.bbox[1]),
@@ -444,6 +482,7 @@ class FrameAnnotator:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1,
                         cv2.LINE_AA)
 
+        # Highlight tracks flagged as sideline personnel with a teal border
         if sideline_ids and tracks:
             for tp in tracks:
                 if tp.track_id in sideline_ids:
